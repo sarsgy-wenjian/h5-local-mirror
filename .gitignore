@@ -2,4 +2,7 @@
 mirror/
 node_modules/
 proxy_miss.log
+prefetch_fail.txt
+__pycache__/
+*.pyc
 *.png

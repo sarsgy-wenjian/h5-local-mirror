@@ -1,12 +1,18 @@
-// _cdp.js — 公共库：连 CDP、按 URL 子串找 page、发鼠标事件（CLI 工具内部用，不需要直接调用）
+// _cdp.js — 公共库：连 CDP、按 URL 子串找 page、发指令（CLI 工具内部用，不需要直接调用）
 const http = require('http');
 
 const PORT = Number(process.env.H5LM_CDP_PORT || 9222);
+const CALL_TIMEOUT_MS = Number(process.env.H5LM_CDP_TIMEOUT_MS || 20000);
 
 function getJSON(url) {
   return new Promise((res, rej) => {
-    http.get(url, r => { let b = ''; r.on('data', d => (b += d)); r.on('end', () => { try { res(JSON.parse(b)); } catch (e) { rej(e); } }); })
-      .on('error', rej);
+    const req = http.get(url, r => {
+      let b = '';
+      r.on('data', d => (b += d));
+      r.on('end', () => { try { res(JSON.parse(b)); } catch (e) { rej(e); } });
+    });
+    req.on('error', rej);
+    req.setTimeout(CALL_TIMEOUT_MS, () => req.destroy(new Error('timeout: GET ' + url)));
   });
 }
 
@@ -16,7 +22,11 @@ class CDP {
     this.id = 0;
     this.pending = new Map();
     this.handlers = [];
-    this.ready = new Promise((res, rej) => { this.ws.onopen = res; this.ws.onerror = rej; });
+    this.closed = false;
+    this.ready = new Promise((res, rej) => {
+      this.ws.onopen = res;
+      this.ws.onerror = () => rej(new Error('WebSocket 连接失败: ' + wsUrl));
+    });
     this.ws.onmessage = ev => {
       const m = JSON.parse(ev.data);
       if (m.id && this.pending.has(m.id)) {
@@ -27,19 +37,40 @@ class CDP {
         this.handlers.forEach(h => h(m));
       }
     };
+    // 连接断开：所有在途请求立刻失败，不要干等到超时
+    this.ws.onclose = () => { this.closed = true; this._rejectAll(new Error('WebSocket 已关闭')); };
+  }
+  _rejectAll(err) {
+    const all = [...this.pending.values()];
+    this.pending.clear();
+    all.forEach(p => p.reject(err));
   }
   send(method, params = {}) {
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-      setTimeout(() => {
+      if (this.closed) return reject(new Error('WebSocket 已关闭'));
+      // 超时计时器必须在响应 / 报错 / 断开时 clearTimeout：
+      // 否则它会拖住 Node 事件循环，进程干完活还要空等满 20s 才退出。
+      const timer = setTimeout(() => {
         if (this.pending.has(id)) { this.pending.delete(id); reject(new Error('timeout: ' + method)); }
-      }, 20000);
+      }, CALL_TIMEOUT_MS);
+      const done = fn => v => { clearTimeout(timer); fn(v); };
+      this.pending.set(id, { resolve: done(resolve), reject: done(reject) });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (e) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(e);
+      }
     });
   }
   on(fn) { this.handlers.push(fn); }
-  close() { try { this.ws.close(); } catch (e) {} }
+  close() {
+    this.closed = true;
+    try { this.ws.close(); } catch (e) {}
+    this._rejectAll(new Error('WebSocket 已关闭'));
+  }
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
