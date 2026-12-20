@@ -1,0 +1,5 @@
+# 依赖 / 本地产物，不要提交
+mirror/
+node_modules/
+proxy_miss.log
+*.png
